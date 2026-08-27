@@ -1,0 +1,224 @@
+\set ON_ERROR_STOP on
+
+-- PostgreSQL 管理员执行一次。先在受控环境评估撤销 PUBLIC 默认权限的影响。
+-- 从受控进程环境读取随机密码，避免真实值进入脚本或 shell 历史：
+-- 由受控 Secret Manager 或部署环境预先注入 BITUNIX_PUBLIC_DB_PASSWORD；
+-- 不要把真实密码内联写入命令行或 shell 历史。
+\getenv role_password BITUNIX_PUBLIC_DB_PASSWORD
+
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+REVOKE CREATE, TEMPORARY ON DATABASE bitunix_ambassador FROM PUBLIC;
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC;
+REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC;
+ALTER DEFAULT PRIVILEGES FOR ROLE tgbot IN SCHEMA public REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+ALTER DEFAULT PRIVILEGES FOR ROLE bitunix_ambassador_app IN SCHEMA public REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'bitunix_ambassador_public') THEN
+    CREATE ROLE bitunix_ambassador_public LOGIN
+      NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT;
+  END IF;
+END
+$$;
+
+-- 每次执行都轮换/收敛现有同名角色，而不是保留历史密码。
+ALTER ROLE bitunix_ambassador_public PASSWORD :'role_password';
+ALTER ROLE bitunix_ambassador_public
+  NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT
+  CONNECTION LIMIT 4;
+ALTER ROLE bitunix_ambassador_public SET search_path = pg_catalog, public;
+ALTER ROLE bitunix_ambassador_public SET statement_timeout = '10s';
+ALTER ROLE bitunix_ambassador_public SET lock_timeout = '3s';
+ALTER ROLE bitunix_ambassador_public SET idle_in_transaction_session_timeout = '10s';
+
+-- 防止已有同名角色意外继承其他读取角色。
+DO $$
+DECLARE inherited_role text;
+BEGIN
+  FOR inherited_role IN
+    SELECT granted.rolname
+    FROM pg_auth_members membership
+    JOIN pg_roles member ON member.oid = membership.member
+    JOIN pg_roles granted ON granted.oid = membership.roleid
+    WHERE member.rolname = 'bitunix_ambassador_public'
+  LOOP
+    EXECUTE format('REVOKE %I FROM bitunix_ambassador_public', inherited_role);
+  END LOOP;
+END
+$$;
+
+REVOKE ALL ON DATABASE bitunix_ambassador FROM bitunix_ambassador_public;
+REVOKE ALL ON SCHEMA public FROM bitunix_ambassador_public;
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM bitunix_ambassador_public;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM bitunix_ambassador_public;
+REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA public FROM bitunix_ambassador_public;
+
+-- REVOKE ALL ON TABLE does not remove historical column-level grants. Revoke
+-- every column ACL explicitly before granting the exact INSERT allowlist below.
+DO $$
+DECLARE public_column record;
+BEGIN
+  FOR public_column IN
+    SELECT namespace.nspname AS schema_name, relation.relname AS table_name, attribute.attname AS column_name
+    FROM pg_class relation
+    JOIN pg_namespace namespace ON namespace.oid = relation.relnamespace
+    JOIN pg_attribute attribute ON attribute.attrelid = relation.oid
+    WHERE namespace.nspname = 'public'
+      AND relation.relkind IN ('r', 'p', 'v', 'm', 'f')
+      AND attribute.attnum > 0
+      AND NOT attribute.attisdropped
+  LOOP
+    EXECUTE format(
+      'REVOKE ALL PRIVILEGES (%I) ON TABLE %I.%I FROM bitunix_ambassador_public',
+      public_column.column_name,
+      public_column.schema_name,
+      public_column.table_name
+    );
+  END LOOP;
+END
+$$;
+
+GRANT CONNECT ON DATABASE bitunix_ambassador TO bitunix_ambassador_public;
+GRANT USAGE ON SCHEMA public TO bitunix_ambassador_public;
+GRANT INSERT (
+  application_id,
+  full_name,
+  uid,
+  email,
+  market,
+  latam_country,
+  city,
+  language,
+  contact_method,
+  contact_account,
+  account_type,
+  community_size,
+  monthly_invites,
+  introduction,
+  methods,
+  channels,
+  referral_preference,
+  referral_acknowledged,
+  privacy_consent,
+  rule_consent,
+  submission_ip,
+  ip_country_code,
+  ip_country_name,
+  ip_region,
+  ip_city,
+  ip_geo_source,
+  expected_country_code,
+  country_match_status,
+  ip_geo_checked_at
+) ON TABLE public.ambassador_applications TO bitunix_ambassador_public;
+GRANT USAGE ON SEQUENCE public.ambassador_applications_id_seq TO bitunix_ambassador_public;
+
+-- 管理员验收：29 个写入列应全部为 true；表级读/改/删应全部为 false。
+SELECT bool_and(has_column_privilege(
+  'bitunix_ambassador_public',
+  'public.ambassador_applications',
+  column_name,
+  'INSERT'
+)) AS all_required_insert_columns
+FROM information_schema.columns
+WHERE table_schema = 'public'
+  AND table_name = 'ambassador_applications'
+  AND column_name = ANY (ARRAY[
+    'application_id','full_name','uid','email','market','latam_country','city','language',
+    'contact_method','contact_account','account_type','community_size','monthly_invites',
+    'introduction','methods','channels','referral_preference','referral_acknowledged',
+    'privacy_consent','rule_consent','submission_ip','ip_country_code','ip_country_name',
+    'ip_region','ip_city','ip_geo_source','expected_country_code','country_match_status',
+    'ip_geo_checked_at'
+  ]);
+
+SELECT
+  NOT has_table_privilege('bitunix_ambassador_public', 'public.ambassador_applications', 'INSERT') AS cannot_insert_unlisted_columns,
+  has_table_privilege('bitunix_ambassador_public', 'public.ambassador_applications', 'SELECT') AS can_select,
+  has_table_privilege('bitunix_ambassador_public', 'public.ambassador_applications', 'UPDATE') AS can_update,
+  has_table_privilege('bitunix_ambassador_public', 'public.ambassador_applications', 'DELETE') AS can_delete,
+  has_table_privilege('bitunix_ambassador_public', 'public.ambassador_applications', 'TRUNCATE') AS can_truncate,
+  has_database_privilege('bitunix_ambassador_public', 'bitunix_ambassador', 'CREATE') AS can_create_in_database,
+  has_database_privilege('bitunix_ambassador_public', 'bitunix_ambassador', 'TEMPORARY') AS can_create_temporary_tables;
+
+SELECT NOT EXISTS (
+  SELECT 1
+  FROM information_schema.columns public_column
+  WHERE public_column.table_schema = 'public'
+    AND (
+      has_column_privilege(
+        'bitunix_ambassador_public',
+        format('%I.%I', public_column.table_schema, public_column.table_name),
+        public_column.column_name,
+        'SELECT'
+      )
+      OR has_column_privilege(
+        'bitunix_ambassador_public',
+        format('%I.%I', public_column.table_schema, public_column.table_name),
+        public_column.column_name,
+        'UPDATE'
+      )
+      OR has_column_privilege(
+        'bitunix_ambassador_public',
+        format('%I.%I', public_column.table_schema, public_column.table_name),
+        public_column.column_name,
+        'REFERENCES'
+      )
+      OR (
+        has_column_privilege(
+          'bitunix_ambassador_public',
+          format('%I.%I', public_column.table_schema, public_column.table_name),
+          public_column.column_name,
+          'INSERT'
+        )
+        AND NOT (
+          public_column.table_name = 'ambassador_applications'
+          AND public_column.column_name = ANY (ARRAY[
+            'application_id','full_name','uid','email','market','latam_country','city','language',
+            'contact_method','contact_account','account_type','community_size','monthly_invites',
+            'introduction','methods','channels','referral_preference','referral_acknowledged',
+            'privacy_consent','rule_consent','submission_ip','ip_country_code','ip_country_name',
+            'ip_region','ip_city','ip_geo_source','expected_country_code','country_match_status',
+            'ip_geo_checked_at'
+          ])
+        )
+      )
+    )
+) AS no_extra_column_privileges;
+
+SELECT
+  NOT EXISTS (
+    SELECT 1
+    FROM pg_class relation
+    JOIN pg_namespace namespace ON namespace.oid = relation.relnamespace
+    WHERE namespace.nspname = 'public'
+      AND relation.relkind IN ('r', 'p', 'v', 'm', 'f')
+      AND (
+        has_table_privilege('bitunix_ambassador_public', relation.oid, 'DELETE')
+        OR has_table_privilege('bitunix_ambassador_public', relation.oid, 'TRUNCATE')
+        OR has_table_privilege('bitunix_ambassador_public', relation.oid, 'TRIGGER')
+        OR has_table_privilege('bitunix_ambassador_public', relation.oid, 'REFERENCES')
+      )
+  ) AS no_relation_mutation_privileges,
+  NOT EXISTS (
+    SELECT 1
+    FROM pg_class sequence_definition
+    JOIN pg_namespace namespace ON namespace.oid = sequence_definition.relnamespace
+    WHERE namespace.nspname = 'public'
+      AND sequence_definition.relkind = 'S'
+      AND (
+        sequence_definition.relname <> 'ambassador_applications_id_seq'
+        AND (
+          has_sequence_privilege('bitunix_ambassador_public', sequence_definition.oid, 'USAGE')
+          OR has_sequence_privilege('bitunix_ambassador_public', sequence_definition.oid, 'SELECT')
+          OR has_sequence_privilege('bitunix_ambassador_public', sequence_definition.oid, 'UPDATE')
+        )
+        OR sequence_definition.relname = 'ambassador_applications_id_seq'
+        AND (
+          has_sequence_privilege('bitunix_ambassador_public', sequence_definition.oid, 'SELECT')
+          OR has_sequence_privilege('bitunix_ambassador_public', sequence_definition.oid, 'UPDATE')
+        )
+      )
+  ) AS no_extra_sequence_privileges;

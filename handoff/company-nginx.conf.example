@@ -1,0 +1,100 @@
+# Reference only. deploy-alibaba.sh writes the production version with absolute paths.
+# Replace ambassador.example.com, PUBLIC_ROOT and 3010 before use.
+
+limit_req_zone $binary_remote_addr zone=bitunix_ambassador_intake:10m rate=10r/m;
+limit_conn_zone $binary_remote_addr zone=bitunix_ambassador_connections:10m;
+log_format bitunix_ambassador_public escape=json '[$time_iso8601] "$request_method $server_protocol" $status $body_bytes_sent $request_time';
+map $uri $bitunix_ambassador_cache_control {
+    default "no-store";
+    ~^/activity/ambassador/assets/ "public, max-age=3600";
+}
+
+server {
+    listen 80 default_server;
+    server_name _;
+    return 444;
+}
+
+server {
+    listen 443 ssl http2 default_server;
+    server_name _;
+    ssl_certificate /etc/letsencrypt/live/ambassador.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/ambassador.example.com/privkey.pem;
+    return 444;
+}
+
+server {
+    listen 80;
+    server_name ambassador.example.com;
+    if ($host != ambassador.example.com) { return 444; }
+
+    access_log /var/log/nginx/bitunix-ambassador-public-access.log bitunix_ambassador_public;
+    error_log /var/log/nginx/bitunix-ambassador-public-error.log crit;
+    location / { return 308 https://ambassador.example.com$request_uri; }
+}
+
+server {
+    listen 443 ssl http2;
+    server_name ambassador.example.com;
+    if ($host != ambassador.example.com) { return 444; }
+
+    access_log /var/log/nginx/bitunix-ambassador-public-access.log bitunix_ambassador_public;
+    error_log /var/log/nginx/bitunix-ambassador-public-error.log crit;
+
+    ssl_certificate /etc/letsencrypt/live/ambassador.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/ambassador.example.com/privkey.pem;
+    server_tokens off;
+
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self' data:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'" always;
+    add_header Cache-Control $bitunix_ambassador_cache_control always;
+
+    location = /activity/ambassador { return 308 /activity/ambassador/; }
+    location = /activity/ambassador/healthz { return 404; }
+    location = /activity/ambassador/index.html {
+        alias PUBLIC_ROOT/dist/index.html;
+    }
+    location = /activity/ambassador/ambassador-runtime-config.js {
+        alias PUBLIC_ROOT/dist/ambassador-runtime-config.js;
+    }
+    location ^~ /activity/ambassador/assets/ {
+        alias PUBLIC_ROOT/dist/assets/;
+        autoindex off;
+        limit_except GET HEAD { deny all; }
+    }
+    location ^~ /activity/ambassador/ {
+        alias PUBLIC_ROOT/dist/;
+        index index.html;
+        autoindex off;
+        limit_except GET HEAD { deny all; }
+    }
+
+    location = /ambassador-api/applications {
+        if ($request_uri != "/ambassador-api/applications") { return 404; }
+        if ($request_method != POST) { return 405; }
+        limit_req zone=bitunix_ambassador_intake burst=4 nodelay;
+        limit_req_status 429;
+        limit_conn bitunix_ambassador_connections 2;
+        client_max_body_size 32k;
+        proxy_request_buffering on;
+        proxy_pass http://127.0.0.1:3010/applications;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location ^~ /ambassador-api/ { return 404; }
+    location = /api { return 404; }
+    location ^~ /api/ { return 404; }
+    location = /admin { return 404; }
+    location ^~ /admin/ { return 404; }
+    location = /ambassador { return 404; }
+    location ^~ /ambassador/ { return 404; }
+    location = / { return 308 /activity/ambassador/; }
+    location / { return 404; }
+}
