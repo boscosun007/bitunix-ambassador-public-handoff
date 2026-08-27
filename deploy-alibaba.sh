@@ -33,7 +33,9 @@ DEPLOY_APPLIED=0
 [[ "${APP_PORT}" =~ ^[0-9]+$ ]] && (( APP_PORT >= 1 && APP_PORT <= 65535 )) || { echo "PUBLIC_INTAKE_PORT is invalid." >&2; exit 1; }
 [[ "${RELEASE_ID}" =~ ^[A-Za-z0-9._-]{1,64}$ ]] || { echo "RELEASE_ID is invalid." >&2; exit 1; }
 
-SSH_IDENTITY_OPTIONS=()
+# Keep the array non-empty for Bash 3.2 with `set -u`, and ensure unattended
+# deployment never falls back to an interactive password prompt.
+SSH_IDENTITY_OPTIONS=(-o BatchMode=yes)
 if [[ -n "${SSH_KEY_PATH}" ]]; then
   [[ -f "${SSH_KEY_PATH}" ]] || { printf 'SSH key does not exist: %s\n' "${SSH_KEY_PATH}" >&2; exit 1; }
   chmod 600 "${SSH_KEY_PATH}"
@@ -471,8 +473,14 @@ NGINX
 ln -sfn "${NGINX_CONFIG_PATH}" "/etc/nginx/sites-enabled/${NGINX_SITE}"
 rm -f /etc/nginx/sites-enabled/default
 nginx -t
-if systemctl list-unit-files --type=service | grep -q "^${LEGACY_APP_NAME}\.service"; then
-  systemctl disable --now "${LEGACY_APP_NAME}" >/dev/null
+# Keep this idempotent when an earlier public deployment has already masked
+# the legacy unit. `systemctl disable --now` returns non-zero for an already
+# masked unit and would otherwise roll back an otherwise healthy deployment.
+if systemctl is-active --quiet "${LEGACY_APP_NAME}"; then
+  systemctl stop "${LEGACY_APP_NAME}"
+fi
+if systemctl is-enabled --quiet "${LEGACY_APP_NAME}"; then
+  systemctl disable "${LEGACY_APP_NAME}"
 fi
 systemctl mask "${LEGACY_APP_NAME}" >/dev/null 2>&1 || true
 systemctl enable nginx >/dev/null
