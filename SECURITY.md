@@ -30,6 +30,20 @@
 - Nginx 对所有非活动路径与非申请接口返回 404，并启用 HSTS、CSP 与常用安全响应头。
 - 80/443 的默认虚拟主机对未知 Host 直接断开，旧 Ubuntu 默认站点不会保留。
 
+## 公司官网同源转发
+
+当静态落地页由 Bitunix 官网承载、申请写入服务仍在独立接收服务器运行时，浏览器不能直连远程数据库或远程 intake 端口。批准的链路是“官网同源精确 POST → 公司边缘 Nginx/WAF → HTTPS mTLS → 独立接收 SNI → 回环 intake → INSERT-only 数据库角色”。
+
+- 前端继续使用同源 `/ambassador-api/applications`，不开放 CORS，OPTIONS 仍拒绝；
+- 公司边缘精确校验 HTTPS Origin、raw URI 和 POST，限制 32 KiB、每访客 IP 速率与并发；
+- 边缘完整验证接收端证书链及 SNI，并使用只为本业务签发的客户端证书；接收端强制验证客户端证书，可选再限制公司固定出口 CIDR；
+- 两层代理均清空 Cookie、Authorization、Proxy-Authorization 和可伪造的转发头；边缘只用 `$remote_addr` 覆盖专用访客 IP 头，接收端仅在 mTLS 成功后把该值传给回环服务；
+- 两层都只开放一个精确 POST，禁止 upstream 自动重试，health、登录、查询、管理及其他 API 均不开放；
+- PostgreSQL 与 `127.0.0.1:3010` 都不因跨服务器接入而开放公网，公司边缘只访问接收端 HTTPS；
+- mTLS 私钥、真实证书、真实域名和公司出口网段必须由受控配置/Secret Manager 下发，不能进入 Git、构建产物、命令行或日志。
+
+请求必须恰好包含 `handoff/application-submission.schema.json` 定义的 19 个客户端字段。application ID、可信提交 IP 与地理检查等 10 个列由 intake 生成，浏览器不能覆盖。详细部署和验收矩阵见 `handoff/公司官网安全转发交接说明.md`。
+
 ## 凭据
 
 真实数据库连接串、服务器私钥、内部系统地址和任何运营凭据只能放在 Git 目录之外。公网运行配置只能包含站点路径与申请 POST 路径。仓库与发布包扫描会检查常见密钥格式、真实数据库 URL、私有实现标识、源码映射、意外文件及 PNG 文本元数据。

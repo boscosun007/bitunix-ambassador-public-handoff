@@ -1,0 +1,101 @@
+# 47 接收服务器的独立 mTLS SNI Nginx 参考配置。
+#
+# 这不是可直接启用的真实配置。启用前必须替换全部 *_REPLACE_ME，安装由
+# 安全团队批准的证书文件，确认 systemd intake 仅监听 127.0.0.1:3010，
+# 再用 nginx -t 验证。不要把真实域名、证书、私钥或出口 CIDR 写回 Git。
+
+# ----- http context -----
+
+map $http_origin $ambassador_origin_request_allowed {
+    default 0;
+    "https://BITUNIX_PUBLIC_HOST_REPLACE_ME" 1;
+}
+
+# 第二层是面向已认证公司边缘的粗粒度容量保护；访客级限制在公司边缘和
+# intake 中执行。生产阈值应由双方压测确认，不能照抄为业务容量承诺。
+limit_req_zone $binary_remote_addr zone=ambassador_origin_per_edge:10m rate=300r/m;
+limit_conn_zone $binary_remote_addr zone=ambassador_origin_connections:10m;
+
+# 日志不记录请求正文、Origin、访客 IP 头或其他申请字段。
+log_format ambassador_origin_minimal escape=json
+    '[$time_iso8601] method=$request_method status=$status bytes=$body_bytes_sent request_time=$request_time';
+
+# ----- dedicated origin SNI -----
+
+server {
+    listen 443 ssl http2;
+    server_name AMBASSADOR_ORIGIN_HOST_REPLACE_ME;
+
+    if ($host != AMBASSADOR_ORIGIN_HOST_REPLACE_ME) { return 444; }
+
+    access_log /var/log/nginx/ambassador-origin-access.log ambassador_origin_minimal;
+    error_log /var/log/nginx/ambassador-origin-error.log crit;
+    server_tokens off;
+
+    ssl_certificate /etc/nginx/ambassador-mtls/origin-server-fullchain.pem;
+    ssl_certificate_key /etc/nginx/ambassador-mtls/origin-server-key.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_tickets off;
+
+    # 强制校验公司边缘专用客户端证书；没有有效证书时不会进入 HTTP 路由。
+    ssl_client_certificate /etc/nginx/ambassador-mtls/company-edge-client-ca.pem;
+    ssl_verify_client on;
+    ssl_verify_depth 2;
+
+    # 可选的第二道来源限制：仅在公司提供稳定出口网段后取消下面两行注释，
+    # 并将占位符替换为批准的 CIDR。mTLS 始终是强制控制，不能因启用 CIDR 而关闭。
+    # allow COMPANY_EGRESS_CIDR_REPLACE_ME;
+    # deny all;
+
+    add_header Cache-Control "no-store" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "no-referrer" always;
+
+    location = /applications {
+        # location 匹配不含查询串，因此另用 raw request URI 拒绝 ?x=...。
+        if ($request_uri != "/applications") { return 404; }
+        if ($request_method != POST) { return 405; }
+        if ($ambassador_origin_request_allowed = 0) { return 403; }
+        if ($http_x_ambassador_client_ip = "") { return 400; }
+
+        limit_req zone=ambassador_origin_per_edge burst=49 nodelay;
+        limit_req_status 429;
+        limit_conn ambassador_origin_connections 8;
+        limit_conn_status 429;
+
+        client_max_body_size 32k;
+        client_body_timeout 10s;
+        proxy_request_buffering on;
+        proxy_http_version 1.1;
+
+        # 动态服务不绑定公网地址；PUBLIC_HOST 必须等于此独立 SNI 占位符的真实值。
+        proxy_pass http://127.0.0.1:3010/applications;
+        proxy_set_header Host AMBASSADOR_ORIGIN_HOST_REPLACE_ME;
+
+        # 只有已通过 mTLS 的公司边缘能到达这里；边缘已用其 $remote_addr 覆盖
+        # X-Ambassador-Client-IP。仅把该值转换成应用认识的 X-Real-IP，且清空
+        # 所有可形成第二条转发链的头，避免浏览器伪造地址或认证上下文。
+        proxy_set_header X-Real-IP $http_x_ambassador_client_ip;
+        proxy_set_header X-Ambassador-Client-IP "";
+        proxy_set_header X-Forwarded-For "";
+        proxy_set_header X-Forwarded-Host "";
+        proxy_set_header Forwarded "";
+        proxy_set_header Cookie "";
+        proxy_set_header Authorization "";
+        proxy_set_header Proxy-Authorization "";
+        proxy_set_header Origin "";
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header Connection "";
+
+        # POST 不重试，避免已写入但响应丢失时再次 INSERT。
+        proxy_next_upstream off;
+        proxy_connect_timeout 2s;
+        proxy_send_timeout 10s;
+        proxy_read_timeout 15s;
+        proxy_hide_header Server;
+        proxy_hide_header Set-Cookie;
+    }
+
+    # 接收 SNI 不发布健康检查、静态页面、查询、登录或通用 API。
+    location / { return 404; }
+}

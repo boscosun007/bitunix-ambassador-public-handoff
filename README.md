@@ -19,6 +19,8 @@ scripts/                     构建、逐文件打包、安全扫描与部署
 handoff/                     Nginx、运行和验收说明
 ```
 
+`handoff/` 同时提供公司官网边缘与独立接收服务器的双层 mTLS 模板，以及与运行时字段集合、枚举和长度上限保持同步的 19 字段 JSON 传输契约。intake 仍会执行更严格的 trim、控制字符和 Email 校验；模板只有占位符，不包含真实域名、证书、密钥或公司出口网段。
+
 ## 本地开发与验证
 
 要求 Node.js 22.13 或更高版本。
@@ -45,6 +47,21 @@ npm run build
 ```
 
 运行配置只包含公开站点路径和申请 POST 路径，不接受登录、查询、管理后台或其他系统的 Origin。
+
+## 部署到 Bitunix 官网
+
+正式部署到公司官网时，推荐保持浏览器同源：页面仍向 `/ambassador-api/applications` 发起 POST，由公司官网 Nginx/WAF 验证精确 Origin、方法、raw URI、请求体大小并按访客 IP 限流，再通过经过完整服务端证书校验的 mTLS 转发到独立接收 SNI。接收服务器强制验证公司边缘专用客户端证书，可选叠加公司固定出口 CIDR，只将请求转发到本机 `127.0.0.1:3010`。
+
+这条链路不需要改前端 CORS，也不开放 PostgreSQL 或 intake 监听端口。公司边缘和接收端都会剥离 Cookie、Authorization 与访客伪造的转发头；只有公司边缘用 TCP 客户端地址覆盖的访客 IP 会在 mTLS 成功后传给 intake。POST 禁止代理自动重试。
+
+运维和安全团队应一起审阅：
+
+- `handoff/company-edge-nginx.conf.example`；
+- `handoff/intake-origin-nginx.conf.example`；
+- `handoff/application-submission.schema.json`；
+- `handoff/公司官网安全转发交接说明.md`。
+
+所有 `*_REPLACE_ME` 必须在 Git 外的受控配置中替换。完整设计、证书轮换、字段映射、部署顺序和负向验收项见上述交接说明。
 
 ## 数据库与申请服务
 

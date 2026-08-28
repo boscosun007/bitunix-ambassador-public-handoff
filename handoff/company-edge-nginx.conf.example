@@ -1,0 +1,93 @@
+# Bitunix 官网边缘 Nginx 参考片段。
+#
+# 这不是可直接启用的完整站点配置。启用前必须：
+# 1. 把所有 *_REPLACE_ME 占位符替换为安全团队批准的值；
+# 2. 将 map/limit_req_zone 放入 http 上下文；
+# 3. 将 location 放入承载大使计划页面的现有 HTTPS server；
+# 4. 用 nginx -t 验证并走公司变更流程。
+#
+# 不要把客户端私钥、真实证书、真实域名或公司出口地址提交到 Git。
+
+# ----- http context -----
+
+# 浏览器必须从大使计划所在的官网 Origin 发起同源 POST。
+map $http_origin $ambassador_application_origin_allowed {
+    default 0;
+    "https://BITUNIX_PUBLIC_HOST_REPLACE_ME" 1;
+}
+
+# 第一层按访客 IP 限流。应用服务仍保留第二层 15 分钟 5 次限制。
+limit_req_zone $binary_remote_addr zone=ambassador_company_edge_per_client:10m rate=5r/m;
+limit_conn_zone $binary_remote_addr zone=ambassador_company_edge_connections:10m;
+
+# 本 location 的日志不记录 URI、查询串、访客 IP、Origin 或请求正文。
+log_format ambassador_company_edge_minimal escape=json
+    '[$time_iso8601] method=$request_method protocol=$server_protocol status=$status bytes=$body_bytes_sent request_time=$request_time';
+
+# ----- existing HTTPS server for BITUNIX_PUBLIC_HOST_REPLACE_ME -----
+
+# 只把以下精确 location 合并到官网现有 HTTPS server 中。
+location = /ambassador-api/applications {
+    # exact location 仍需拒绝查询串、编码变体和非 POST 方法。
+    if ($request_uri != "/ambassador-api/applications") { return 404; }
+    if ($request_method != POST) { return 405; }
+    if ($ambassador_application_origin_allowed = 0) { return 403; }
+
+    limit_req zone=ambassador_company_edge_per_client burst=4 nodelay;
+    limit_req_status 429;
+    limit_conn ambassador_company_edge_connections 2;
+    limit_conn_status 429;
+
+    client_max_body_size 32k;
+    client_body_timeout 10s;
+    access_log /var/log/nginx/ambassador-company-edge-access.log ambassador_company_edge_minimal;
+    error_log /var/log/nginx/ambassador-company-edge-error.log crit;
+    proxy_request_buffering on;
+    proxy_http_version 1.1;
+
+    # 固定路径转发；浏览器永远看不到接收端域名，也不需要 CORS。
+    proxy_pass https://AMBASSADOR_ORIGIN_HOST_REPLACE_ME/applications;
+    proxy_set_header Host AMBASSADOR_ORIGIN_HOST_REPLACE_ME;
+    proxy_ssl_server_name on;
+    proxy_ssl_name AMBASSADOR_ORIGIN_HOST_REPLACE_ME;
+    proxy_ssl_protocols TLSv1.2 TLSv1.3;
+
+    # 双向 TLS：验证 47 服务器，并用公司边缘专用客户端证书证明调用方身份。
+    proxy_ssl_verify on;
+    proxy_ssl_verify_depth 2;
+    proxy_ssl_trusted_certificate /etc/nginx/ambassador-mtls/origin-server-ca.pem;
+    proxy_ssl_certificate /etc/nginx/ambassador-mtls/company-edge-client.pem;
+    proxy_ssl_certificate_key /etc/nginx/ambassador-mtls/company-edge-client-key.pem;
+    proxy_ssl_session_reuse on;
+
+    # 不接受访客伪造的身份/转发头。若官网前方还有公司 CDN/WAF，必须先用
+    # 公司批准的 real_ip 配置和固定 CDN 网段还原 $remote_addr；绝不能直接
+    # 信任任意访客提供的 X-Forwarded-For。X-Ambassador-Client-IP 始终由
+    # Nginx 用已可信的 $remote_addr 覆盖，接收端只能在 mTLS 成功后信任它。
+    proxy_set_header Cookie "";
+    proxy_set_header Authorization "";
+    proxy_set_header Proxy-Authorization "";
+    proxy_set_header Forwarded "";
+    proxy_set_header X-Forwarded-For "";
+    proxy_set_header X-Forwarded-Host "";
+    proxy_set_header X-Real-IP "";
+    proxy_set_header X-Ambassador-Client-IP $remote_addr;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header Origin $http_origin;
+    proxy_set_header Connection "";
+
+    # POST 不自动重试，避免上游已写入但响应中断时产生第二条申请。
+    proxy_next_upstream off;
+    proxy_connect_timeout 5s;
+    proxy_send_timeout 10s;
+    proxy_read_timeout 15s;
+
+    proxy_hide_header Server;
+    proxy_hide_header Set-Cookie;
+    add_header Cache-Control "no-store" always;
+    add_header X-Content-Type-Options "nosniff" always;
+}
+
+# 同一前缀下不存在 health、查询、登录或其他 API。
+location = /ambassador-api { return 404; }
+location ^~ /ambassador-api/ { return 404; }
